@@ -116,27 +116,28 @@ function norm(s){return s.normalize('NFD').replace(/[̀-ͯ]/g,'').toUpperCase().
 function parseReport(lines){
   const L=lines.map(l=>norm(l.replace(/^\s*\d+\.\s*/,'')));
   const find=key=>L.findIndex(l=>l.startsWith(key));
-  const pick=(key,opts,stopKeys)=>{
+  const pick=(key,opts,stopKeys,loose)=>{
     const i=find(key); if(i<0) return null;
     const rest=L[i].slice(key.length);
     // same line: the option must be the line's tail after the name (allow the name to be longer than key)
     if(rest){ const o=opts.find(o=>rest.endsWith(o[0]))||opts.find(o=>rest.startsWith(o[0])); if(o) return o }
     for(let j=i+1;j<Math.min(L.length,i+9);j++){
       if(stopKeys.some(k=>L[j].startsWith(k))) break;
-      const o=opts.find(o=>L[j]===o[0]); if(o) return o;
+      // multiplier options can be long ("Competit amb algunes dificultats") and get wrapped or put on their own line
+      const o=opts.find(o=>L[j]===o[0])||(loose&&opts.find(o=>L[j].startsWith(o[0]))); if(o) return o;
     }
     return null;
   };
   const allKeys=TEMPLATE.blocks.flatMap(b=>b.items.map(it=>it[2])).concat(TEMPLATE.mults.map(m=>m.key));
   const head=lines.slice(0,3).join(' ');
-  const out={template:(head.match(/(PISTA|V[ÍI]DEO)\s+(MASC|FEM)[^\n]*?\d{4}/i)||[''])[0].trim(),items:{},mults:{},missing:[]};
+  const out={template:(head.match(/(PISTA|V[ÍI]DEO)\s+(MASC|FEM)[^\n]*?\d{4}/i)||[''])[0].trim(),items:{},mults:{},missing:[],multMiss:[]};
   for(const b of TEMPLATE.blocks) for(const it of b.items){
     const o=pick(it[2],TEMPLATE.ratings,allKeys.filter(k=>k!==it[2]));
     if(o) out.items[it[2]]=o[0]==='OPTIMA'?'OPTIM':o[0]; else {out.items[it[2]]=null;out.missing.push(it[0])}
   }
   for(const m of TEMPLATE.mults){
-    const o=pick(m.key,m.opts,allKeys.filter(k=>k!==m.key));
-    if(o) out.mults[m.key]=o[0]; else {out.mults[m.key]=m.opts.find(x=>x[2]===1)[0];out.missing.push(m.name)}
+    const o=pick(m.key,m.opts,allKeys.filter(k=>k!==m.key),true);
+    if(o) out.mults[m.key]=o[0]; else {out.mults[m.key]=m.opts.find(x=>x[2]===1)[0];out.missing.push(m.name);out.multMiss.push(m.key)}
   }
   return out;
 }
@@ -191,7 +192,7 @@ async function addFiles(files){
       const lines=await readPdf(f);const r=parseReport(lines);
       const found=TEMPLATE.blocks.flatMap(b=>b.items).filter(it=>r.items[it[2]]).length;
       if(found<5){bad.push(f.name);continue}
-      reports.push({id:++uid,name:f.name,match:teams(lines),template:r.template,items:{...r.items},orig:{...r.items},mults:{...r.mults},origM:{...r.mults},missing:r.missing});ok++;
+      reports.push({id:++uid,name:f.name,match:teams(lines),template:r.template,items:{...r.items},orig:{...r.items},mults:{...r.mults},origM:{...r.mults},missing:r.missing,multMiss:new Set(r.multMiss)});ok++;
     }catch(e){bad.push(f.name)}
   }
   $('#status').textContent=(ok?`${ok} informe${ok>1?'s':''} afegit${ok>1?'s':''}.`:'')+(bad.length?` No s'ha pogut llegir com a informe: ${bad.join(', ')}.`:'');
@@ -202,15 +203,17 @@ function card(r){
   const s=score(r.items,r.mults);
   const notMasc=r.template&&!/PISTA\s+MASC/i.test(r.template);
   const miss=TEMPLATE.blocks.flatMap(b=>b.items).filter(it=>!r.items[it[2]]).map(it=>it[0]);
+  const missM=TEMPLATE.mults.filter(m=>r.multMiss.has(m.key)).map(m=>m.name);
   const multTxt=s.mult===1?'sense multiplicadors':`suma ${fmt(s.base)} × ${s.mult.toLocaleString('ca-ES',{maximumFractionDigits:4})}`;
   return `<article class="card" data-id="${r.id}">
   <div class="head"><div><div class="fname">${esc(r.match||r.name)}</div><div class="tmpl">${esc(r.match?r.name+' · ':'')}${esc(r.template||'Plantilla no identificada')}</div></div>
   <div style="display:flex;align-items:flex-start;gap:6px"><div class="score"><div class="big">${fmt(s.total)}</div><small>${multTxt}</small></div><button class="x" data-del="${r.id}" aria-label="Treu aquest informe">×</button></div></div>
   <div class="blocks">${s.blocks.map(b=>`<div class="blk"><div class="t">${esc(b.name)}</div><div class="v">${fmt(b.pts)} <i>/ ${b.w}</i></div><div class="meter"><div style="width:${b.pct===null?0:b.pct*100}%"></div></div></div>`).join('')}</div>
   ${miss.length?`<div class="warn">No s'ha detectat la valoració de: ${esc(miss.join(', '))}. Ara no compten; obre el detall per posar-la a mà.</div>`:''}
-  <details class="det"${miss.length?' open':''}><summary>Detall i correccions</summary><div class="grid">
+  ${missM.length?`<div class="warn">No s'ha detectat el multiplicador: ${esc(missM.join(', '))}. Ara compta ×1; obre el detall per revisar-lo.</div>`:''}
+  <details class="det"${miss.length||missM.length?' open':''}><summary>Detall i correccions</summary><div class="grid">
   ${TEMPLATE.blocks.map((b,bi)=>`<div class="grp"><h3><span>${esc(b.name)}</span><span>${fmt(s.blocks[bi].pts)}</span></h3>${b.items.map(it=>`<div class="row${r.items[it[2]]?'':' miss'}"><span class="lbl">${esc(it[0])}</span><select data-k="${it[2]}" class="${r.items[it[2]]!==r.orig[it[2]]?'chg':''}" aria-label="${esc(it[0])}">${r.items[it[2]]?'':'<option value="">— no detectat —</option>'}${opt(RATING_OPTS,r.items[it[2]])}</select><span class="w">${it[1]}</span></div>`).join('')}</div>`).join('')}
-  <div class="grp"><h3><span>Multiplicadors</span><span>×${s.mult.toLocaleString('ca-ES',{maximumFractionDigits:4})}</span></h3>${TEMPLATE.mults.map(m=>`<div class="row"><span class="lbl">${esc(m.name)}</span><select data-m="${m.key}" class="${r.mults[m.key]!==r.origM[m.key]?'chg':''}" aria-label="${esc(m.name)}">${opt(m.opts.map(o=>[o[0],`${o[1]} ×${String(o[2]).replace('.',',')}`]),r.mults[m.key])}</select><span class="w"></span></div>`).join('')}</div>
+  <div class="grp"><h3><span>Multiplicadors</span><span>×${s.mult.toLocaleString('ca-ES',{maximumFractionDigits:4})}</span></h3>${TEMPLATE.mults.map(m=>`<div class="row${r.multMiss.has(m.key)?' miss':''}"><span class="lbl">${esc(m.name)}</span><select data-m="${m.key}" class="${r.mults[m.key]!==r.origM[m.key]?'chg':''}" aria-label="${esc(m.name)}">${opt(m.opts.map(o=>[o[0],`${o[1]} ×${String(o[2]).replace('.',',')}`]),r.mults[m.key])}</select><span class="w"></span></div>`).join('')}</div>
   </div></details></article>`;
 }
 function render(){
@@ -233,7 +236,7 @@ $('#file').addEventListener('change',e=>{addFiles(e.target.files);e.target.value
 $('#cards').addEventListener('change',e=>{
   const c=e.target.closest('.card');if(!c)return;const r=reports.find(x=>x.id==c.dataset.id);
   if(e.target.dataset.k){r.items[e.target.dataset.k]=e.target.value||null}
-  if(e.target.dataset.m){r.mults[e.target.dataset.m]=e.target.value}
+  if(e.target.dataset.m){r.mults[e.target.dataset.m]=e.target.value;r.multMiss.delete(e.target.dataset.m)}
   render();
 });
 $('#cards').addEventListener('click',e=>{const id=e.target.dataset.del;if(!id)return;reports.splice(reports.findIndex(r=>r.id==id),1);render()});
